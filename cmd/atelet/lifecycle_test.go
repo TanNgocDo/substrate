@@ -1757,6 +1757,93 @@ func TestImmediateCheckpointWithoutLocalCopy(t *testing.T) {
 	}
 }
 
+// populateVolumeMountPoint leaves a file under the actor's external volume
+// mount point, as an unmount that failed does. The cleanup after a checkpoint
+// fails until the returned directory is removed.
+func populateVolumeMountPoint(t *testing.T) string {
+	t.Helper()
+	dir := filepath.Join(ateletpath.ExternalVolumeMountsDir(pluginActorUID), "vol")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "data"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+// TestCheckpointCleanupFailureIsRetryable fails the cleanup that follows an
+// immediate checkpoint, after the snapshot is uploaded and committed. The
+// error is Unavailable, which the control plane does not crash the actor for,
+// and a retried Checkpoint finishes the cleanup without checkpointing again.
+func TestCheckpointCleanupFailureIsRetryable(t *testing.T) {
+	a := runPluginActor(t)
+	var workerCheckpoints atomic.Int32
+	a.worker.onCheckpoint = func() { workerCheckpoints.Add(1) }
+	snap := a.snapshot("suspend-snap-1", 1)
+	mountPoint := populateVolumeMountPoint(t)
+
+	_, err := a.checkpoint(t, snap, ateletpb.UploadMode_UPLOAD_MODE_IMMEDIATE)
+	if got := apierror.Code(err); got != codes.Unavailable {
+		t.Fatalf("Checkpoint: code = %v (err %v), want %v", got, err, codes.Unavailable)
+	}
+	if !slices.Contains(a.store.keys(), manifestKey("suspend-snap-1")) {
+		t.Errorf("objects = %v, want the snapshot uploaded", a.store.keys())
+	}
+
+	if err := os.RemoveAll(mountPoint); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := a.checkpoint(t, snap, ateletpb.UploadMode_UPLOAD_MODE_IMMEDIATE)
+	if err != nil {
+		t.Fatalf("retried Checkpoint: %v", err)
+	}
+	if n := workerCheckpoints.Load(); n != 1 {
+		t.Errorf("worker checkpointed the actor %d times, want once", n)
+	}
+	if got := resp.GetState().GetLatestDurable().GetSnapshot(); !proto.Equal(got, snap) {
+		t.Errorf("latest_durable = %v, want %v", got, snap)
+	}
+}
+
+// TestCheckpointCleanupStopsRetryingAfterConsecutiveFailures keeps the cleanup
+// after a deferred checkpoint failing: once it has failed
+// maxConsecutiveCheckpointCleanupFailures times in a row, the error is
+// Internal, which crashes the actor.
+func TestCheckpointCleanupStopsRetryingAfterConsecutiveFailures(t *testing.T) {
+	a := runPluginActor(t)
+	snap := a.snapshot("suspend-snap-1", 1)
+	mountPoint := populateVolumeMountPoint(t)
+	checkpointCode := func() codes.Code {
+		_, err := a.checkpoint(t, snap, ateletpb.UploadMode_UPLOAD_MODE_DEFERRED)
+		return apierror.Code(err)
+	}
+	failRetryably := func(after string) {
+		t.Helper()
+		for i := 1; i < maxConsecutiveCheckpointCleanupFailures; i++ {
+			if got := checkpointCode(); got != codes.Unavailable {
+				t.Fatalf("Checkpoint %d %s: code = %v, want %v", i, after, got, codes.Unavailable)
+			}
+		}
+	}
+
+	failRetryably("at first")
+	if got := checkpointCode(); got != codes.Internal {
+		t.Fatalf("Checkpoint %d code = %v, want %v", maxConsecutiveCheckpointCleanupFailures, got, codes.Internal)
+	}
+
+	// Giving up starts the count over, and so does a cleanup that succeeds.
+	failRetryably("after giving up")
+	if err := os.RemoveAll(mountPoint); err != nil {
+		t.Fatal(err)
+	}
+	if got := checkpointCode(); got != codes.OK {
+		t.Fatalf("Checkpoint with the mount point removed: code = %v, want %v", got, codes.OK)
+	}
+	populateVolumeMountPoint(t)
+	failRetryably("after a success")
+}
+
 // TestStaleCheckpointRetryLeavesRestoredActorAlone retries a Checkpoint
 // after the actor was restored from the snapshot it committed, from its local
 // copy or, once atelet detached it, from its upload: atelet answers from that

@@ -778,7 +778,10 @@ type Atelet struct {
 	// restoreFailures counts each actor's consecutive retryable worker restore
 	// failures, so a restore that can never succeed stops being retried (see
 	// boundRetryableRestoreError).
-	restoreFailures restoreFailureCounter
+	restoreFailures retryableFailureCounter
+	// checkpointCleanupFailures counts each actor's consecutive failures to
+	// clean up after a committed checkpoint (see boundCheckpointCleanupError).
+	checkpointCleanupFailures retryableFailureCounter
 	// bootID is the node's boot ID (see bootid.Read), recorded in the manifest
 	// of each local snapshot. A local snapshot recording another, or none,
 	// was written before the node last rebooted.
@@ -1248,9 +1251,12 @@ func (s *Atelet) committedCheckpointState(ctx context.Context, req *ateletpb.Che
 // volumes, and empties its directories (or removes its files except
 // snapshot-state.json when keepLocal is false, as after a detach or a failed
 // local copy). Each step is idempotent, so a retried Checkpoint runs them
-// again.
-func (s *Atelet) cleanUpAfterCheckpoint(ctx context.Context, req *ateletpb.CheckpointRequest, keepLocal bool) error {
+// again. boundCheckpointCleanupError chooses the code of its error.
+func (s *Atelet) cleanUpAfterCheckpoint(ctx context.Context, req *ateletpb.CheckpointRequest, keepLocal bool) (err error) {
 	actorUID := req.GetActorUid()
+	defer func() {
+		err = s.boundCheckpointCleanupError(ctx, actorUID, req.GetSnapshot().GetSnapshotUuid(), err)
+	}()
 
 	// Delete the actor's earlier local snapshots only now that this checkpoint
 	// has committed its own. A checkpoint that fails before then leaves the
@@ -1280,7 +1286,6 @@ func (s *Atelet) cleanUpAfterCheckpoint(ctx context.Context, req *ateletpb.Check
 		return fmt.Errorf("while unmounting external volumes: %w", err)
 	}
 
-	// Note: we do not crash the actor if resetting the directory fails.
 	if keepLocal {
 		if err := s.actorDirs.ResetActorDirs(ctx, actorUID); err != nil {
 			return fmt.Errorf("while resetting actor dirs: %w", err)
@@ -1291,6 +1296,36 @@ func (s *Atelet) cleanUpAfterCheckpoint(ctx context.Context, req *ateletpb.Check
 		}
 	}
 	return nil
+}
+
+// maxConsecutiveCheckpointCleanupFailures is the number of consecutive
+// failures to clean up after one committed snapshot at which atelet gives up
+// and reports the failure as Internal, crashing the actor. A volume that never
+// unmounts would otherwise keep the actor SUSPENDING, which cannot be reverted.
+const maxConsecutiveCheckpointCleanupFailures = 3
+
+// boundCheckpointCleanupError returns the error a Checkpoint fails with when
+// cleaning up after it committed snapshotUUID for actorUID failed with err.
+// The error is Unavailable: the snapshot stays committed and a retried
+// Checkpoint only runs the cleanup again, so the control plane keeps the actor
+// SUSPENDING for a retry. Crashing it would leave the snapshot for a revert to
+// discard. Once the cleanup has failed
+// maxConsecutiveCheckpointCleanupFailures times in a row, the error is
+// Internal. An attempt that ctx cut short is not counted.
+func (s *Atelet) boundCheckpointCleanupError(ctx context.Context, actorUID, snapshotUUID string, err error) error {
+	if err == nil {
+		s.checkpointCleanupFailures.reset(actorUID)
+		return nil
+	}
+	if ctx.Err() != nil {
+		return apierror.Unavailable("while cleaning up after checkpoint: %w", err)
+	}
+	n := s.checkpointCleanupFailures.add(actorUID, snapshotUUID)
+	if n < maxConsecutiveCheckpointCleanupFailures {
+		return apierror.Unavailable("while cleaning up after checkpoint: %w", err)
+	}
+	s.checkpointCleanupFailures.reset(actorUID)
+	return apierror.Internal("cleanup after checkpoint failed %d times in a row, giving up: %v", n, err)
 }
 
 func checkpointSnapshotFiles(resp *ateworkerpb.CheckpointWorkloadResponse, required bool) (files, dataFiles []string, err error) {
@@ -1997,34 +2032,34 @@ func workerRestoreError(ctx context.Context, err error) error {
 // the actor RESUMING forever, visible only as 503s.
 const maxConsecutiveRetryableRestoreFailures = 3
 
-// restoreFailureCounter counts each actor's consecutive retryable worker
-// restore failures on this node, per snapshot. The zero value is ready to use.
-// Entries for actors that left this node stay until the actor is restored or
-// terminated here again.
-type restoreFailureCounter struct {
+// retryableFailureCounter counts each actor's consecutive retryable failures
+// of one operation on this node, per snapshot. The zero value is ready to use.
+// Entries for actors that left this node stay until the actor runs the
+// operation or is terminated here again.
+type retryableFailureCounter struct {
 	mu      sync.Mutex
-	streaks map[string]restoreFailureStreak
+	streaks map[string]retryableFailureStreak
 }
 
-// restoreFailureStreak is one actor's run of consecutive retryable restore
-// failures of the snapshot snapshotUUID.
-type restoreFailureStreak struct {
+// retryableFailureStreak is one actor's run of consecutive retryable failures
+// for the snapshot snapshotUUID.
+type retryableFailureStreak struct {
 	snapshotUUID string
 	failures     int
 }
 
-// add records another consecutive failure to restore snapshotUUID for actorUID
-// and returns the count. A failure for another snapshot than the actor's
+// add records another consecutive failure for snapshotUUID and actorUID and
+// returns the count. A failure for another snapshot than the actor's
 // current streak starts a new streak.
-func (c *restoreFailureCounter) add(actorUID, snapshotUUID string) int {
+func (c *retryableFailureCounter) add(actorUID, snapshotUUID string) int {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.streaks == nil {
-		c.streaks = map[string]restoreFailureStreak{}
+		c.streaks = map[string]retryableFailureStreak{}
 	}
 	streak := c.streaks[actorUID]
 	if streak.snapshotUUID != snapshotUUID {
-		streak = restoreFailureStreak{snapshotUUID: snapshotUUID}
+		streak = retryableFailureStreak{snapshotUUID: snapshotUUID}
 	}
 	streak.failures++
 	c.streaks[actorUID] = streak
@@ -2032,7 +2067,7 @@ func (c *restoreFailureCounter) add(actorUID, snapshotUUID string) int {
 }
 
 // reset forgets actorUID's consecutive failures.
-func (c *restoreFailureCounter) reset(actorUID string) {
+func (c *retryableFailureCounter) reset(actorUID string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	delete(c.streaks, actorUID)
@@ -2122,6 +2157,7 @@ func (s *Atelet) Terminate(ctx context.Context, req *ateletpb.TerminateRequest) 
 		return nil, fmt.Errorf("failed to remove actor directories during terminate (actor: %s, actorUID: %s): %w", actorRef, actorUID, err)
 	}
 	s.restoreFailures.reset(actorUID)
+	s.checkpointCleanupFailures.reset(actorUID)
 
 	return &ateletpb.TerminateResponse{}, nil
 }
